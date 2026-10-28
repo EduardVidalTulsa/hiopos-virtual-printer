@@ -1,0 +1,15 @@
+# Example systemd unit. Adjust paths, user and the printer address.
+[Unit]
+Description=Virtual receipt printer for HioPOS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hiopos
+WorkingDirectory=/opt/hiopos-virtual-printer
+ExecStart=/opt/hiopos-virtual-printer/venv/bin/python impressora.py --printer 192.0.2.73 --data /var/lib/hiopos-printer
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
