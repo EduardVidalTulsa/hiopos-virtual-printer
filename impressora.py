@@ -16,8 +16,14 @@
 # until the POS closes the connection, then printed or filtered.
 # A raw copy of every job is kept in <data>/tiquets/YYYYMMDD/HHMMSS_ip.bin.
 #
+# With --usb DEV a second, USB thermal printer shares the work: jobs that are a cash sale (a line
+# "Efectiu 12,34") go to the USB printer first, card jobs (receipts, declined notice) to the network
+# printer first, and if one fails the other is tried. The USB node is only accepted if its USB id
+# is --usb-id, so a label printer on the same hub is never opened. The network printer may be
+# down: HioPOS's status queries are then answered here and everything goes to USB.
+#
 # usage: impressora.py --printer HOST[:PORT] [--listen [ADDR:]PORT] [--data DIR] [--receipts DIR]
-#                      [--no-filter]
+#                      [--no-filter] [--usb DEV [--usb-id VID:PID]]
 import argparse, asyncio, os, re, socket, logging, time
 from datetime import datetime
 import escpos_pdf, rebuts_resum
@@ -29,6 +35,9 @@ ap.add_argument("--data", default=os.path.dirname(os.path.abspath(__file__)),
                 help="directory for raw job copies (tiquets/) and shared state (estat/)")
 ap.add_argument("--receipts", help="directory for card receipt PDFs and summaries (default DATA/rebuts)")
 ap.add_argument("--no-filter", action="store_true", help="plain pass-through, keep copies only")
+ap.add_argument("--usb", metavar="DEV", help="USB thermal printer node (e.g. a udev symlink to /dev/usb/lpN) for cash tickets")
+ap.add_argument("--usb-id", default="0fe6:811e", metavar="VID:PID",
+                help="USB id the --usb node must have (default 0fe6:811e, a common ESC/POS printer)")
 args = ap.parse_args()
 
 IMPRESSORA, _, PORT_IMPRESSORA = args.printer.partition(":")
@@ -36,6 +45,8 @@ PORT_IMPRESSORA = int(PORT_IMPRESSORA or 9100)
 ADRECA, _, PORT = args.listen.rpartition(":")
 ADRECA, PORT = ADRECA or "0.0.0.0", int(PORT)
 FILTRE = not args.no_filter
+USB = args.usb
+USB_VID, _, USB_PID = args.usb_id.lower().partition(":")
 BASE = args.data
 REBUTS = args.receipts or os.path.join(BASE, "rebuts")
 # only the merchant copy; the customer copy comes below the sales ticket and is printed as is
@@ -126,6 +137,87 @@ def nom_bascula(ip):
         return ip
 
 
+def _read(f):
+    try:
+        return open(f).read().strip()
+    except OSError:
+        return None
+
+
+def usb_device(path):
+    """Returns the node (/dev/usb/lpN) if it is the thermal printer with the expected USB id, else
+    None. The lpN number changes with the connection order, so the id is checked in sysfs and no
+    other printer is ever accepted (a label printer may share the bus and hub)."""
+    if not path or not os.path.exists(path):
+        return None
+    real = os.path.realpath(path)
+    d = os.path.realpath(f"/sys/class/usbmisc/{os.path.basename(real)}")
+    while d not in ("/", "/sys", ""):
+        vid = _read(os.path.join(d, "idVendor"))
+        if vid is not None:
+            pid = _read(os.path.join(d, "idProduct"))
+            return real if (vid, pid) == (USB_VID, USB_PID) else None
+        d = os.path.dirname(d)
+    return None
+
+
+def _write_usb(data):
+    dev = usb_device(USB)
+    if dev is None:
+        raise OSError(f"USB thermal printer not found at {USB}")
+    with open(dev, "wb", buffering=0) as f:
+        mv = memoryview(data)
+        while mv:
+            mv = mv[f.write(mv):]
+
+
+async def print_usb(data):
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_write_usb, bytes(data)), 15)
+        return True
+    except Exception as e:
+        log(f"USB: print error: {e!r}")
+        return False
+
+
+async def print_ip(data):
+    try:
+        _, w = await asyncio.wait_for(asyncio.open_connection(IMPRESSORA, PORT_IMPRESSORA), 5)
+        w.write(data)
+        await asyncio.wait_for(w.drain(), 10)
+        w.close()
+        return True
+    except Exception as e:
+        log(f"IP {IMPRESSORA}: print error: {e!r}")
+        return False
+
+
+CARD = re.compile(r"Tarjeta de cr|Id apl:|Ejemplar para el comercio")
+CASH = re.compile(r"^\s*(Efectiu|Efectivo)\s+\d+[.,]\d{2}\b", re.M)
+
+
+def printer_order(text, is_card):
+    """Which printer to try first. Card -> network (then USB). Cash -> USB (then network). Anything
+    else (a notice, a test) -> network. Without --usb, network only."""
+    if USB is None:
+        return ["ip"]
+    if is_card or CARD.search(text):
+        return ["ip", "usb"]
+    if CASH.search(text):
+        return ["usb", "ip"]
+    return ["ip", "usb"]
+
+
+async def send_job(data, order):
+    for i, dest in enumerate(order):
+        ok = await (print_ip(data) if dest == "ip" else print_usb(data))
+        if ok:
+            log(f"job printed on {dest.upper()}" + (f" ({order[0].upper()} failed)" if i else ""))
+            return True
+    log(f"!! job NOT printed on any printer ({', '.join(order)}): the raw copy stays in tiquets/")
+    return False
+
+
 async def resposta(r_imp, w_cli, rebut):
     try:
         while data := await r_imp.read(4096):
@@ -138,14 +230,21 @@ async def resposta(r_imp, w_cli, rebut):
 
 async def client(r_cli, w_cli):
     ip = w_cli.get_extra_info("peername")[0]
+    r_imp = w_imp = torna = None
     try:
         r_imp, w_imp = await asyncio.wait_for(asyncio.open_connection(IMPRESSORA, PORT_IMPRESSORA), 5)
     except Exception as e:
-        log(f"{ip}: cannot connect to the printer {IMPRESSORA}: {e!r}")
-        w_cli.close()
-        return
+        if USB is None:
+            log(f"{ip}: cannot connect to the printer {IMPRESSORA}: {e!r}")
+            w_cli.close()
+            return
+        # network printer down: answer the status queries ourselves (as an online printer) and
+        # the job goes to USB
+        log(f"{ip}: cannot connect to the printer {IMPRESSORA} ({e!r}), printing on USB")
+        r_imp = w_imp = None
     enviat, rebut = bytearray(), bytearray()
-    torna = asyncio.create_task(resposta(r_imp, w_cli, rebut))
+    if w_imp:
+        torna = asyncio.create_task(resposta(r_imp, w_cli, rebut))
     vist = 0
     try:
         while True:
@@ -157,30 +256,40 @@ async def client(r_cli, w_cli):
                 break
             enviat.extend(data)
             if not FILTRE:
-                w_imp.write(data)
+                if w_imp:
+                    w_imp.write(data)
                 continue
             # forward new status queries right away (DLE EOT n)
             for m in re.finditer(rb"\x10\x04[\x01-\x04]", bytes(enviat[max(0, vist - 2):])):
-                w_imp.write(m.group(0))
+                if w_imp:
+                    w_imp.write(m.group(0))
+                else:
+                    w_cli.write(b"\x12")   # "online" answer to the status query
             vist = len(enviat)
-            await w_imp.drain()
+            if w_imp:
+                await w_imp.drain()
+            else:
+                await w_cli.drain()
     except (ConnectionError, OSError):
         pass
 
     imprimir, rebut_dades, es_denegat = separa(enviat)
-    if FILTRE and enviat and imprimir:
-        w_imp.write(imprimir)
-    if es_denegat:
-        b = nom_bascula(ip)
-        w_imp.write(avis_denegat(b, escpos_pdf.text_pla(rebut_dades), venedor(b, enviat)))
-    try:
-        await w_imp.drain()
-        if w_imp.can_write_eof():
-            w_imp.write_eof()
-        await asyncio.wait_for(torna, 5)
-    except Exception:
-        pass
-    w_imp.close()
+    if FILTRE and enviat:
+        dades = imprimir or b""
+        if es_denegat:
+            b = nom_bascula(ip)
+            dades += avis_denegat(b, escpos_pdf.text_pla(rebut_dades), venedor(b, enviat))
+        if dades:
+            text = escpos_pdf.text_pla(imprimir) if imprimir else ""
+            await send_job(dades, printer_order(text, rebut_dades is not None or es_denegat))
+    if w_imp:
+        try:
+            if w_imp.can_write_eof():
+                w_imp.write_eof()
+            await asyncio.wait_for(torna, 5)
+        except Exception:
+            pass
+        w_imp.close()
     w_cli.close()
 
     if not enviat:
@@ -210,18 +319,15 @@ async def client(r_cli, w_cli):
         except Exception as e:
             # if the PDF fails, better print the receipt than lose it
             log(f"{ip}: error creating the PDF ({e!r}), printing it")
-            try:
-                _, w = await asyncio.wait_for(asyncio.open_connection(IMPRESSORA, PORT_IMPRESSORA), 5)
-                w.write(rebut_dades); await w.drain(); w.close()
-            except Exception as e2:
-                log(f"{ip}: could not print it either: {e2!r}")
+            await send_job(rebut_dades, ["ip", "usb"] if USB else ["ip"])
     else:
         log(f"{ip}: {len(enviat)} bytes printed, {len(rebut)} bytes of answer")
 
 
 async def main():
     srv = await asyncio.start_server(client, ADRECA, PORT)
-    log(f"listening on {ADRECA}:{PORT}, forwarding to {IMPRESSORA}:{PORT_IMPRESSORA} ({'with' if FILTRE else 'without'} card receipt filter)")
+    log(f"listening on {ADRECA}:{PORT}, forwarding to {IMPRESSORA}:{PORT_IMPRESSORA}, USB {USB or '-'} "
+        f"({'with' if FILTRE else 'without'} card receipt filter)")
     async with srv:
         await srv.serve_forever()
 
